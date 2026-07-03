@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Un solo pase de intento de creación de la VM devoto-secretaria.
-# El cron de GitHub Actions lo re-invoca cada ~10 min. Idempotente.
+# Bucle interno de intentos de creación de la VM devoto-secretaria.
+# Corre ~5h dentro de un solo job de GitHub Actions, intentando cada 5 min.
+# El concurrency del workflow encadena un job con el siguiente => cobertura continua
+# sin depender de la (poco fiable) puntualidad del cron de GitHub.
 set -uo pipefail
 export SUPPRESS_LABEL_WARNING=True
 
@@ -12,60 +14,77 @@ DISPLAY_NAME="devoto-secretaria"
 SHAPE="VM.Standard.A1.Flex"
 ADS=( "dZbC:EU-FRANKFURT-1-AD-1" "dZbC:EU-FRANKFURT-1-AD-2" "dZbC:EU-FRANKFURT-1-AD-3" )
 
+SLEEP_BETWEEN_PASSES=300        # 5 min entre pasadas completas
+RUN_SECONDS=$(( 5 * 3600 ))     # este job vive ~5h; luego lo releva el siguiente
+DEADLINE=$(( $(date +%s) + RUN_SECONDS ))
+
 log(){ echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*"; }
 
-# --- Idempotencia: si ya existe una instancia no terminada, no crear otra ---
-EXISTING=$(oci compute instance list --compartment-id "$TENANCY" --display-name "$DISPLAY_NAME" --output json 2>/dev/null \
-  | python3 -c "
+instance_exists() {
+  oci compute instance list --compartment-id "$TENANCY" --display-name "$DISPLAY_NAME" --output json 2>/dev/null \
+    | python3 -c "
 import json,sys
 try:
     d=json.load(sys.stdin); i=[x for x in d.get('data',[]) if x.get('lifecycle-state')!='TERMINATED']
     print(i[0]['id'] if i else '')
 except Exception:
-    print('')" 2>/dev/null)
+    print('')" 2>/dev/null
+}
 
+# --- Idempotencia inicial ---
+EXISTING=$(instance_exists)
 if [ -n "$EXISTING" ]; then
   log "Ya existe instancia $EXISTING. Nada que hacer."
   echo "ALREADY_EXISTS" > hunt_status.txt
   exit 0
 fi
 
-for AD in "${ADS[@]}"; do
-  log "Intentando en $AD..."
-  OUT=$(oci compute instance launch \
-    --compartment-id "$TENANCY" --availability-domain "$AD" \
-    --shape "$SHAPE" --shape-config '{"ocpus":2,"memoryInGBs":12}' \
-    --display-name "$DISPLAY_NAME" --image-id "$IMAGE" --subnet-id "$SUBNET" \
-    --assign-public-ip true --ssh-authorized-keys-file "$SSH_KEY_FILE" \
-    --output json 2>&1)
-  ST=$?
-  if [ $ST -eq 0 ]; then
-    IID=$(echo "$OUT" | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['id'])" 2>/dev/null)
-    log "CREADA. OCID: $IID en $AD"
-    oci compute instance get --instance-id "$IID" --wait-for-state RUNNING --max-wait-seconds 240 >/dev/null 2>&1 || true
-    IP=$(oci compute instance list-vnics --instance-id "$IID" --output json 2>/dev/null \
-      | python3 -c "
+pass_num=0
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  pass_num=$((pass_num+1))
+  log "=== Pasada #$pass_num ==="
+  for AD in "${ADS[@]}"; do
+    log "Intentando en $AD..."
+    OUT=$(oci compute instance launch \
+      --compartment-id "$TENANCY" --availability-domain "$AD" \
+      --shape "$SHAPE" --shape-config '{"ocpus":2,"memoryInGBs":12}' \
+      --display-name "$DISPLAY_NAME" --image-id "$IMAGE" --subnet-id "$SUBNET" \
+      --assign-public-ip true --ssh-authorized-keys-file "$SSH_KEY_FILE" \
+      --output json 2>&1)
+    ST=$?
+    if [ $ST -eq 0 ]; then
+      IID=$(echo "$OUT" | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['id'])" 2>/dev/null)
+      log "CREADA. OCID: $IID en $AD"
+      oci compute instance get --instance-id "$IID" --wait-for-state RUNNING --max-wait-seconds 240 >/dev/null 2>&1 || true
+      IP=$(oci compute instance list-vnics --instance-id "$IID" --output json 2>/dev/null \
+        | python3 -c "
 import json,sys
 try:
     d=json.load(sys.stdin); print(d['data'][0].get('public-ip') or 'desconocida')
 except Exception:
     print('desconocida')" 2>/dev/null)
-    log "IP publica: $IP"
-    printf 'CREATED\n%s\n%s\n%s\n' "$IID" "$AD" "$IP" > hunt_status.txt
-    exit 0
+      log "IP publica: $IP"
+      printf 'CREATED\n%s\n%s\n%s\n' "$IID" "$AD" "$IP" > hunt_status.txt
+      exit 0
+    fi
+    if echo "$OUT" | grep -qiE "NotAuthenticated|AuthorizationFailed|Could not find config|Failed to load key|InvalidSignature|NotAuthorizedOrNotFound"; then
+      log "ERROR de autenticacion/config: $OUT"
+      echo "AUTH_ERROR" > hunt_status.txt
+      exit 1
+    fi
+    if echo "$OUT" | grep -qi "Out of host capacity"; then
+      log "Sin capacidad en $AD."
+    else
+      log "Error transitorio en $AD: $(echo "$OUT" | tr '\n' ' ' | head -c 200)"
+    fi
+  done
+  # ¿Nos queda tiempo para otra pasada tras dormir? Si no, salimos y el siguiente job releva.
+  if [ "$(( $(date +%s) + SLEEP_BETWEEN_PASSES ))" -ge "$DEADLINE" ]; then
+    break
   fi
-  if echo "$OUT" | grep -qiE "NotAuthenticated|AuthorizationFailed|Could not find config|Failed to load key|InvalidSignature|NotAuthorizedOrNotFound"; then
-    log "ERROR de autenticacion/config: $OUT"
-    echo "AUTH_ERROR" > hunt_status.txt
-    exit 1
-  fi
-  if echo "$OUT" | grep -qi "Out of host capacity"; then
-    log "Sin capacidad en $AD."
-  else
-    log "Error transitorio en $AD: $(echo "$OUT" | tr '\n' ' ' | head -c 200)"
-  fi
+  sleep "$SLEEP_BETWEEN_PASSES"
 done
 
-log "Pase completo sin capacidad. El cron reintentara."
-echo "NO_CAPACITY" > hunt_status.txt
+log "Presupuesto de tiempo del job agotado ($pass_num pasadas). El siguiente job releva."
+echo "TIME_BUDGET_EXHAUSTED" > hunt_status.txt
 exit 0

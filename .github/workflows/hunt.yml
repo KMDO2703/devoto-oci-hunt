@@ -2,9 +2,11 @@ name: hunt
 
 on:
   schedule:
-    - cron: '*/10 * * * *'   # cada ~10 min (GitHub puede retrasarlo bajo carga)
-  workflow_dispatch: {}        # botón de ejecución manual
+    - cron: '*/30 * * * *'   # cada ~30 min; solo necesita disparar 1 vez cada 5h para encadenar
+  workflow_dispatch: {}        # botón de ejecución manual (arranque y respaldo)
 
+# Solo un job a la vez. Los disparos del cron durante un job en curso quedan "pending"
+# y arrancan en cuanto el actual termina => cobertura continua encadenada.
 concurrency:
   group: hunt
   cancel-in-progress: false
@@ -17,7 +19,7 @@ permissions:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 330   # ~5.5h; el bucle interno corre ~5h y sale con margen
     steps:
       - uses: actions/checkout@v4
 
@@ -39,7 +41,7 @@ jobs:
       - name: Instalar OCI CLI
         run: pip install --quiet oci-cli
 
-      - name: Intentar crear la VM
+      - name: Bucle de intentos (~5h)
         run: bash hunt.sh
 
       - name: Avisar y auto-desactivar si se creó

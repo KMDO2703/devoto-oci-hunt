@@ -1,0 +1,68 @@
+name: hunt
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'   # cada ~10 min (GitHub puede retrasarlo bajo carga)
+  workflow_dispatch: {}        # botón de ejecución manual
+
+concurrency:
+  group: hunt
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar credenciales OCI
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "${{ secrets.OCI_KEY }}" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/oci_api_key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=${{ secrets.OCI_USER }}
+          fingerprint=${{ secrets.OCI_FINGERPRINT }}
+          tenancy=${{ secrets.OCI_TENANCY }}
+          region=eu-frankfurt-1
+          key_file=$HOME/.oci/oci_api_key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Instalar OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Intentar crear la VM
+        run: bash hunt.sh
+
+      - name: Avisar y auto-desactivar si se creó
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f hunt_status.txt ] || exit 0
+          STATUS=$(head -1 hunt_status.txt)
+          if [ "$STATUS" = "CREATED" ]; then
+            IID=$(sed -n '2p' hunt_status.txt)
+            AD=$(sed -n '3p' hunt_status.txt)
+            IP=$(sed -n '4p' hunt_status.txt)
+            {
+              echo "La instancia devoto-secretaria se creó correctamente."
+              echo ""
+              echo "- Availability Domain: $AD"
+              echo "- OCID: $IID"
+              echo "- IP pública: $IP"
+              echo ""
+              echo "Siguiente paso: conectar por SSH (ssh -i ~/.ssh/devoto_oracle ubuntu@$IP) y continuar Fase 1/2."
+              echo "Este workflow se ha auto-desactivado; ya no seguirá reintentando."
+            } > issue_body.txt
+            gh issue create --title "✅ VM devoto-secretaria CREADA — IP $IP" --body-file issue_body.txt || true
+            gh workflow disable hunt.yml || true
+          fi

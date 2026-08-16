@@ -12,6 +12,11 @@ IMAGE="ocid1.image.oc1.eu-frankfurt-1.aaaaaaaa33mxho6qsnmm4yu7xo3nrnvjubiimgqpsc
 SSH_KEY_FILE="devoto_oracle.pub"
 DISPLAY_NAME="devoto-secretaria"
 SHAPE="VM.Standard.A1.Flex"
+# Se prueban DOS tallas por zona: primero la grande y, si no hay hueco, la de
+# reserva. Un host con 1 OCPU libre concede 1/6 pero rechaza 2/12, así que pedir
+# solo la grande deja fuera la mitad de las oportunidades (44 días sin capacidad
+# con 2/12 en exclusiva, 2026-08-16). 6 GB sobran: DEVOTO usa ~800 MB.
+SHAPE_CONFIGS=( '{"ocpus":2,"memoryInGBs":12}' '{"ocpus":1,"memoryInGBs":6}' )
 ADS=( "dZbC:EU-FRANKFURT-1-AD-1" "dZbC:EU-FRANKFURT-1-AD-2" "dZbC:EU-FRANKFURT-1-AD-3" )
 
 SLEEP_BETWEEN_PASSES=300        # 5 min entre pasadas completas
@@ -44,39 +49,45 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   pass_num=$((pass_num+1))
   log "=== Pasada #$pass_num ==="
   for AD in "${ADS[@]}"; do
-    log "Intentando en $AD..."
-    OUT=$(oci compute instance launch \
-      --compartment-id "$TENANCY" --availability-domain "$AD" \
-      --shape "$SHAPE" --shape-config '{"ocpus":2,"memoryInGBs":12}' \
-      --display-name "$DISPLAY_NAME" --image-id "$IMAGE" --subnet-id "$SUBNET" \
-      --assign-public-ip true --ssh-authorized-keys-file "$SSH_KEY_FILE" \
-      --output json 2>&1)
-    ST=$?
-    if [ $ST -eq 0 ]; then
-      IID=$(echo "$OUT" | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['id'])" 2>/dev/null)
-      log "CREADA. OCID: $IID en $AD"
-      oci compute instance get --instance-id "$IID" --wait-for-state RUNNING --max-wait-seconds 240 >/dev/null 2>&1 || true
-      IP=$(oci compute instance list-vnics --instance-id "$IID" --output json 2>/dev/null \
-        | python3 -c "
+    for CFG in "${SHAPE_CONFIGS[@]}"; do
+      log "Intentando en $AD con $CFG..."
+      OUT=$(oci compute instance launch \
+        --compartment-id "$TENANCY" --availability-domain "$AD" \
+        --shape "$SHAPE" --shape-config "$CFG" \
+        --display-name "$DISPLAY_NAME" --image-id "$IMAGE" --subnet-id "$SUBNET" \
+        --assign-public-ip true --ssh-authorized-keys-file "$SSH_KEY_FILE" \
+        --output json 2>&1)
+      ST=$?
+      if [ $ST -eq 0 ]; then
+        IID=$(echo "$OUT" | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['id'])" 2>/dev/null)
+        log "CREADA. OCID: $IID en $AD con $CFG"
+        oci compute instance get --instance-id "$IID" --wait-for-state RUNNING --max-wait-seconds 240 >/dev/null 2>&1 || true
+        IP=$(oci compute instance list-vnics --instance-id "$IID" --output json 2>/dev/null \
+          | python3 -c "
 import json,sys
 try:
     d=json.load(sys.stdin); print(d['data'][0].get('public-ip') or 'desconocida')
 except Exception:
     print('desconocida')" 2>/dev/null)
-      log "IP publica: $IP"
-      printf 'CREATED\n%s\n%s\n%s\n' "$IID" "$AD" "$IP" > hunt_status.txt
-      exit 0
-    fi
-    if echo "$OUT" | grep -qiE "NotAuthenticated|AuthorizationFailed|Could not find config|Failed to load key|InvalidSignature|NotAuthorizedOrNotFound"; then
-      log "ERROR de autenticacion/config: $OUT"
-      echo "AUTH_ERROR" > hunt_status.txt
-      exit 1
-    fi
-    if echo "$OUT" | grep -qi "Out of host capacity"; then
-      log "Sin capacidad en $AD."
-    else
-      log "Error transitorio en $AD: $(echo "$OUT" | tr '\n' ' ' | head -c 200)"
-    fi
+        log "IP publica: $IP"
+        printf 'CREATED\n%s\n%s\n%s\n%s\n' "$IID" "$AD" "$IP" "$CFG" > hunt_status.txt
+        exit 0
+      fi
+      if echo "$OUT" | grep -qiE "NotAuthenticated|AuthorizationFailed|Could not find config|Failed to load key|InvalidSignature|NotAuthorizedOrNotFound"; then
+        log "ERROR de autenticacion/config: $OUT"
+        echo "AUTH_ERROR" > hunt_status.txt
+        exit 1
+      fi
+      # LimitExceeded = ya se consumió la cuota Always Free (p.ej. otra VM viva):
+      # insistir con la talla grande no sirve, pero sí probar la siguiente.
+      if echo "$OUT" | grep -qi "Out of host capacity"; then
+        log "Sin capacidad en $AD para $CFG."
+      elif echo "$OUT" | grep -qi "LimitExceeded"; then
+        log "Cuota agotada para $CFG en $AD."
+      else
+        log "Error transitorio en $AD ($CFG): $(echo "$OUT" | tr '\n' ' ' | head -c 200)"
+      fi
+    done
   done
   # ¿Nos queda tiempo para otra pasada tras dormir? Si no, salimos y el siguiente job releva.
   if [ "$(( $(date +%s) + SLEEP_BETWEEN_PASSES ))" -ge "$DEADLINE" ]; then
